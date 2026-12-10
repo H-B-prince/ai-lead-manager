@@ -27,7 +27,7 @@ const resp = (code, body) => ({ getResponseCode: () => code, getContentText: () 
 const good = { category: 'Wholesale', urgency: 'HIGH', value: 'high', product: '20 kg espresso blend weekly', phone: 'call +995 555 12-34-56 pls', summary: 'Cafe wants weekly beans.', reply: 'Hi Nino, thanks for writing.\nAnna' };
 const ctx = {
   SpreadsheetApp: {
-    getActive: () => ({ getSheetByName: n => sheets[n] || null, getUrl: () => 'https://docs.example/sheet', insertSheet: n => (sheets[n] = makeSheet(n, [])) }),
+    getActive: () => ({ getSheetByName: n => sheets[n] || null, getUrl: () => 'https://docs.example/sheet', setSpreadsheetLocale() {}, insertSheet: n => (sheets[n] = makeSheet(n, [])) }),
     getUi: () => ({ alert() {} }),
     newDataValidation: () => ({ requireValueInList() { return this; }, build() { return {}; } }),
   },
@@ -63,7 +63,7 @@ assert.strictEqual(ctx.processNewLeads(), 1);
 assert.deepStrictEqual(G(sheets)[1].slice(4), ['wholesale', 'high', 'high', '20 kg espresso blend weekly', "'+995 555 12-34-56", 'Cafe wants weekly beans.', 'Hi Nino, thanks for writing.\nAnna', 'Needs review', '']);
 assert.strictEqual(G(sheets)[2][11], 'Sent');
 assert.strictEqual(ai().length, 1);
-assert.ok(ai()[0].url.includes('/models/gemini-2.5-flash:generateContent'));
+assert.ok(ai()[0].url.includes('/models/gemini-3.5-flash:generateContent'));
 assert.strictEqual(ai()[0].headers['x-goog-api-key'], 'g-key');
 assert.ok(!ai()[0].url.includes('g-key'), 'key is not in the URL');
 assert.ok(ai()[0].body.systemInstruction.parts[0].text.includes('["wholesale","workshop","complaint","other"]'), 'categories come from Settings');
@@ -90,6 +90,12 @@ assert.deepStrictEqual(G(sheets).slice(1).map(r => r[11]), ['Error', 'Error', 'E
 assert.ok(/gemini API 500/.test(G(sheets)[1][12]) && /gemini API 400/.test(G(sheets)[2][12]) && /not JSON/.test(G(sheets)[3][12]) && /empty reply/.test(G(sheets)[4][12]));
 assert.strictEqual(ai().length, 3 + 1 + 1 + 1 + 3, 'retry only on 429 and 5xx');
 assert.ok(sheets.Log.grid.length === 6, 'every row is logged');
+
+// 3b. Retry: failed rows without a draft are processed again, a failed send is left alone
+llm = () => good; fetches = [];
+G(sheets)[1][10] = 'draft exists'; // pretend this one failed at sending
+assert.strictEqual(ctx.retryFailedRows(), 3);
+assert.deepStrictEqual(G(sheets).slice(1).map(r => r[11]), ['Error', 'Needs review', 'Needs review', 'Needs review', 'Needs review']);
 
 // 4. Missing key; failed Telegram does not lose the lead; lock held -> no work
 run([lead('A', 'a@x.io', 'hi')], {}, () => good);

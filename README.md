@@ -25,6 +25,7 @@ manager sets "Approved" -> reply is emailed -> status "Sent"
   up to 3 times, a wrong key or a bad request is not.
 - **Safe to run twice.** Rows with a status are skipped, a script lock stops two runs from
   handling the same row, and a reply marked `Sent` is not sent again.
+- **Failed rows can be retried** from the menu (`Retry failed rows`) once the cause is fixed.
 - **Settings without code.** Business description, categories, reply tone and signature are
   cells in the Settings sheet.
 - **Keys in Script Properties**, not in the sheet and not in the code. The Gemini key goes in a
@@ -40,8 +41,12 @@ manager sets "Approved" -> reply is emailed -> status "Sent"
    - `LLM_MODEL` (optional)
    - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (optional, for alerts)
 3. Reload the sheet. In the `Lead Manager` menu run `Set up sheets`, then `Install triggers`.
-4. Create a Google Form with the questions Name, Email, Message and link it to the `Leads` sheet
-   (or type a row by hand and run `Process new leads`).
+4. Create a Google Form with the questions Name, Email, Message and link it to the `Leads` sheet.
+   To try it without a form, run `Add demo leads` and then `Process new leads`.
+
+`Set up sheets` switches the spreadsheet locale to `en_US`, because the Dashboard formulas use
+commas as separators. The default Gemini model is `gemini-3.5-flash`; set `LLM_MODEL` to use
+another one.
 
 ## Tests
 
