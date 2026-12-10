@@ -51,6 +51,7 @@ function onOpen() {
     .addItem('Retry failed rows', 'retryFailedRows')
     .addSeparator()
     .addItem('Set up sheets', 'setupSheets')
+    .addItem('Create intake form', 'createIntakeForm')
     .addItem('Add demo leads', 'seedDemoLeads')
     .addItem('Install triggers', 'installTriggers')
     .addItem('Test Telegram alert', 'testTelegram')
@@ -344,6 +345,43 @@ function setupSheets() {
     ['By category', '=IFERROR(QUERY(Leads!E2:E,"select E, count(E) where E is not null group by E label count(E) \'\'",0),"")']
   ]);
   dash.getRange(1, 1, 7, 1).setFontWeight('bold');
+}
+
+/**
+ * Creates a Google Form (Name, Email, Message) that writes into this spreadsheet.
+ * Google puts form answers on a new tab, so that tab becomes the Leads sheet
+ * and the rows of the old Leads sheet are copied over.
+ */
+function createIntakeForm() {
+  var ss = SpreadsheetApp.getActive();
+  var linked = ss.getSheets().filter(function (sh) { return sh.getFormUrl(); });
+  if (linked.length) throw new Error('A form is already linked to this spreadsheet: ' + linked[0].getFormUrl());
+  var before = ss.getSheets().map(function (sh) { return sh.getSheetId(); });
+
+  var form = FormApp.create('Contact ' + readSettings_()['Reply signature'].split(',').pop().trim());
+  form.setDescription('Leave a message and we will get back to you.');
+  form.addTextItem().setTitle('Name').setRequired(true);
+  form.addTextItem().setTitle('Email').setRequired(true)
+    .setValidation(FormApp.createTextValidation().requireTextIsEmail().build());
+  form.addParagraphTextItem().setTitle('Message').setRequired(true);
+  form.setDestination(FormApp.DestinationType.SPREADSHEET, ss.getId());
+  SpreadsheetApp.flush();
+
+  var responses = ss.getSheets().filter(function (sh) { return before.indexOf(sh.getSheetId()) === -1; })[0];
+  if (!responses) throw new Error('The form was created, but its answers tab did not appear. Reload the sheet.');
+  var old = ss.getSheetByName(LEADS_SHEET);
+  if (old) {
+    if (old.getLastRow() > 1) {
+      var rows = old.getRange(2, 1, old.getLastRow() - 1, HEADERS.length).getValues();
+      responses.getRange(2, 1, rows.length, HEADERS.length).setValues(rows);
+    }
+    old.setName(LEADS_SHEET + ' (old)');
+    old.hideSheet();
+  }
+  responses.setName(LEADS_SHEET);
+  setupSheets();
+  log_('ok', 'form created: ' + form.getPublishedUrl());
+  return form.getPublishedUrl();
 }
 
 /** Five made-up messages to try the flow without a form. */
