@@ -9,7 +9,7 @@
  *   LLM_PROVIDER        "gemini" or "openai"
  *   GEMINI_API_KEY      key for the Gemini API
  *   OPENAI_API_KEY      key for the OpenAI API
- *   LLM_MODEL           optional, overrides the default model of the provider
+ *   LLM_MODEL           optional, one model or several separated by commas (the next one is the fallback)
  *   TELEGRAM_BOT_TOKEN  optional, token of the bot that alerts the manager
  *   TELEGRAM_CHAT_ID    optional, chat the alerts go to
  */
@@ -30,9 +30,11 @@ var HEADERS = ['Timestamp', 'Name', 'Email', 'Message', 'Category', 'Urgency', '
 var STATUS = { REVIEW: 'Needs review', APPROVED: 'Approved', SENT: 'Sent', REJECTED: 'Rejected', ERROR: 'Error' };
 var URGENCY = ['high', 'medium', 'low'];
 var VALUE = ['high', 'medium', 'low'];
-var DEFAULT_MODELS = { gemini: 'gemini-3.5-flash', openai: 'gpt-4o-mini' };
+// The second model is the fallback when the first one is overloaded.
+var DEFAULT_MODELS = { gemini: 'gemini-3.5-flash-lite, gemini-3.5-flash', openai: 'gpt-4o-mini' };
 var MAX_ROWS_PER_RUN = 25;
 var MAX_ATTEMPTS = 3;
+var STARTED_MARK = 'started, try ';
 
 var DEFAULT_SETTINGS = [
   ['Business', 'Bright Bean, a small coffee roastery. We sell roasted beans online, supply cafes and offices wholesale, and run barista workshops.'],
@@ -94,6 +96,17 @@ function processNewLeads() {
       var status = String(row[COL.STATUS - 1]).trim();
       if (!message || status) continue; // empty row or already handled
       var rowNumber = i + 2;
+      // A hung API call can kill the whole run. The mark shows the next run how many
+      // times this row was started, so one bad row cannot block the queue forever.
+      var note = String(row[COL.NOTE - 1]);
+      var tries = note.indexOf(STARTED_MARK) === 0 ? Number(note.slice(STARTED_MARK.length)) || 0 : 0;
+      if (tries >= MAX_ATTEMPTS) {
+        sheet.getRange(rowNumber, COL.STATUS, 1, 2).setValues([[STATUS.ERROR, 'No answer from the model in ' + tries + ' runs']]);
+        log_('error', 'row ' + rowNumber + ': no answer from the model in ' + tries + ' runs');
+        continue;
+      }
+      sheet.getRange(rowNumber, COL.NOTE, 1, 1).setValues([[STARTED_MARK + (tries + 1)]]);
+      SpreadsheetApp.flush();
       try {
         var lead = analyzeLead_(row, settings);
         // one write per row: finished rows survive if the run is cut off
@@ -178,6 +191,7 @@ function analyzeLead_(row, settings) {
     '"summary": one sentence, up to 20 words\n' +
     '"reply": a reply to the customer, 2-5 sentences, tone: ' + settings['Reply tone'] + '. ' +
     'Do not promise prices, discounts or dates that are not in the message. ' +
+    'Do not state facts about the business that are not in the description above; say you will check instead. ' +
     'End with the signature: ' + settings['Reply signature'];
   var user = 'Name: ' + String(row[COL.NAME - 1]).slice(0, 200) + '\n' +
     'Message:\n' + String(row[COL.MESSAGE - 1]).slice(0, 6000);
@@ -188,18 +202,22 @@ function analyzeLead_(row, settings) {
 function callLlm_(system, user) {
   var props = PropertiesService.getScriptProperties();
   var provider = String(props.getProperty('LLM_PROVIDER') || 'gemini').toLowerCase();
-  var model = props.getProperty('LLM_MODEL') || DEFAULT_MODELS[provider];
+  var models = splitModels_(props.getProperty('LLM_MODEL') || DEFAULT_MODELS[provider]);
   var request;
   if (provider === 'gemini') {
     var geminiKey = props.getProperty('GEMINI_API_KEY');
     if (!geminiKey) throw new Error('Add GEMINI_API_KEY to Script Properties');
     request = {
-      url: 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent',
+      url: function (model) {
+        return 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
+      },
       headers: { 'x-goog-api-key': geminiKey },
-      body: {
-        systemInstruction: { parts: [{ text: system }] },
-        contents: [{ role: 'user', parts: [{ text: user }] }],
-        generationConfig: { responseMimeType: 'application/json', temperature: 0.2 }
+      body: function () {
+        return {
+          systemInstruction: { parts: [{ text: system }] },
+          contents: [{ role: 'user', parts: [{ text: user }] }],
+          generationConfig: { responseMimeType: 'application/json', temperature: 0.2 }
+        };
       },
       pick: function (data) { return data.candidates[0].content.parts[0].text; }
     };
@@ -207,12 +225,14 @@ function callLlm_(system, user) {
     var openaiKey = props.getProperty('OPENAI_API_KEY');
     if (!openaiKey) throw new Error('Add OPENAI_API_KEY to Script Properties');
     request = {
-      url: 'https://api.openai.com/v1/chat/completions',
+      url: function () { return 'https://api.openai.com/v1/chat/completions'; },
       headers: { Authorization: 'Bearer ' + openaiKey },
-      body: {
-        model: model,
-        response_format: { type: 'json_object' },
-        messages: [{ role: 'system', content: system }, { role: 'user', content: user }]
+      body: function (model) {
+        return {
+          model: model,
+          response_format: { type: 'json_object' },
+          messages: [{ role: 'system', content: system }, { role: 'user', content: user }]
+        };
       },
       pick: function (data) { return data.choices[0].message.content; }
     };
@@ -222,13 +242,20 @@ function callLlm_(system, user) {
 
   var lastError = '';
   for (var attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    var response = UrlFetchApp.fetch(request.url, {
-      method: 'post',
-      contentType: 'application/json',
-      headers: request.headers,
-      payload: JSON.stringify(request.body),
-      muteHttpExceptions: true
-    });
+    var model = models[(attempt - 1) % models.length]; // overloaded model: the retry goes to the next one
+    var response;
+    try {
+      response = UrlFetchApp.fetch(request.url(model), {
+        method: 'post',
+        contentType: 'application/json',
+        headers: request.headers,
+        payload: JSON.stringify(request.body(model)),
+        muteHttpExceptions: true
+      });
+    } catch (e) { // no answer at all (timeout, network): the next attempt goes to the next model
+      lastError = provider + ' (' + model + ') did not answer: ' + String(e.message).slice(0, 100);
+      continue;
+    }
     var code = response.getResponseCode();
     if (code === 200) {
       try {
@@ -237,7 +264,7 @@ function callLlm_(system, user) {
         throw new Error(provider + ' returned an answer without text');
       }
     }
-    lastError = provider + ' API ' + code + ': ' + response.getContentText().slice(0, 150);
+    lastError = provider + ' API ' + code + ' (' + model + '): ' + response.getContentText().slice(0, 150);
     if (code !== 429 && code < 500) break;          // our mistake, a retry will not help
     if (attempt < MAX_ATTEMPTS) Utilities.sleep(2000 * attempt); // rate limit or outage: wait and retry
   }
@@ -335,14 +362,15 @@ function setupSheets() {
   if (log.getLastRow() < 1) log.getRange(1, 1, 1, 3).setValues([['Time', 'Level', 'Message']]).setFontWeight('bold');
 
   var dash = ss.getSheetByName(DASHBOARD_SHEET) || ss.insertSheet(DASHBOARD_SHEET);
+  // Whole columns on purpose: a form inserts its rows at the top and would shift ranges like D2:D.
   dash.getRange(1, 1, 7, 2).setValues([
-    ['Leads total', '=COUNTA(Leads!D2:D)'],
-    ['Waiting for review', '=COUNTIF(Leads!L2:L,"Needs review")'],
-    ['Replies sent', '=COUNTIF(Leads!L2:L,"Sent")'],
-    ['Urgent and not answered', '=COUNTIFS(Leads!F2:F,"high",Leads!L2:L,"Needs review")'],
-    ['High value', '=COUNTIF(Leads!G2:G,"high")'],
-    ['Errors', '=COUNTIF(Leads!L2:L,"Error")'],
-    ['By category', '=IFERROR(QUERY(Leads!E2:E,"select E, count(E) where E is not null group by E label count(E) \'\'",0),"")']
+    ['Leads total', '=MAX(COUNTA(Leads!D:D)-1,0)'],
+    ['Waiting for review', '=COUNTIF(Leads!L:L,"Needs review")'],
+    ['Replies sent', '=COUNTIF(Leads!L:L,"Sent")'],
+    ['Urgent and not answered', '=COUNTIFS(Leads!F:F,"high",Leads!L:L,"Needs review")'],
+    ['High value', '=COUNTIF(Leads!G:G,"high")'],
+    ['Errors', '=COUNTIF(Leads!L:L,"Error")'],
+    ['By category', '=IFERROR(QUERY(Leads!E:E,"select E, count(E) where E is not null group by E label count(E) \'\'",1),"")']
   ]);
   dash.getRange(1, 1, 7, 1).setFontWeight('bold');
 }
@@ -427,6 +455,12 @@ function getSheet_(name) {
 function splitList_(text) {
   var items = String(text).split(',').map(function (s) { return s.trim().toLowerCase(); }).filter(String);
   if (items.indexOf('other') === -1) items.push('other');
+  return items;
+}
+
+function splitModels_(text) {
+  var items = String(text).split(',').map(function (s) { return s.trim(); }).filter(String);
+  if (!items.length) throw new Error('LLM_MODEL is empty');
   return items;
 }
 

@@ -46,8 +46,11 @@ manager sets "Approved" -> reply is emailed -> status "Sent"
    `Process new leads`.
 
 `Set up sheets` switches the spreadsheet locale to `en_US`, because the Dashboard formulas use
-commas as separators. The default Gemini model is `gemini-3.5-flash`; set `LLM_MODEL` to use
-another one.
+commas as separators. By default the script calls `gemini-3.5-flash-lite` and falls back to `gemini-3.5-flash` when the
+first one is overloaded. `LLM_MODEL` takes one model or several separated by commas.
+
+If an API call hangs and Google stops the run, the row keeps a `started, try N` note. After three
+such runs the row gets status `Error` and the rest of the queue goes on.
 
 ## Tests
 

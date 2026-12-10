@@ -29,6 +29,7 @@ const ctx = {
   SpreadsheetApp: {
     getActive: () => ({ getSheetByName: n => sheets[n] || null, getUrl: () => 'https://docs.example/sheet', setSpreadsheetLocale() {}, insertSheet: n => (sheets[n] = makeSheet(n, [])) }),
     getUi: () => ({ alert() {} }),
+    flush() {},
     newDataValidation: () => ({ requireValueInList() { return this; }, build() { return {}; } }),
   },
   PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] ?? null }) },
@@ -40,6 +41,7 @@ const ctx = {
     if (url.includes('api.telegram.org')) return props.TG_FAIL ? resp(403, 'blocked') : resp(200, { ok: true });
     const text = url.includes('googleapis') ? body.contents[0].parts[0].text : body.messages[1].content;
     const answer = llm(text);
+    if (answer === 'THROW') throw new Error('Address unavailable');
     if (typeof answer === 'number') return resp(answer, 'err body');
     const content = typeof answer === 'string' ? answer : JSON.stringify(answer);
     return url.includes('googleapis')
@@ -63,7 +65,7 @@ assert.strictEqual(ctx.processNewLeads(), 1);
 assert.deepStrictEqual(G(sheets)[1].slice(4), ['wholesale', 'high', 'high', '20 kg espresso blend weekly', "'+995 555 12-34-56", 'Cafe wants weekly beans.', 'Hi Nino, thanks for writing.\nAnna', 'Needs review', '']);
 assert.strictEqual(G(sheets)[2][11], 'Sent');
 assert.strictEqual(ai().length, 1);
-assert.ok(ai()[0].url.includes('/models/gemini-3.5-flash:generateContent'));
+assert.ok(ai()[0].url.includes('/models/gemini-3.5-flash-lite:generateContent'));
 assert.strictEqual(ai()[0].headers['x-goog-api-key'], 'g-key');
 assert.ok(!ai()[0].url.includes('g-key'), 'key is not in the URL');
 assert.ok(ai()[0].body.systemInstruction.parts[0].text.includes('["wholesale","workshop","complaint","other"]'), 'categories come from Settings');
@@ -96,6 +98,27 @@ llm = () => good; fetches = [];
 G(sheets)[1][10] = 'draft exists'; // pretend this one failed at sending
 assert.strictEqual(ctx.retryFailedRows(), 3);
 assert.deepStrictEqual(G(sheets).slice(1).map(r => r[11]), ['Error', 'Needs review', 'Needs review', 'Needs review', 'Needs review']);
+
+// 3a. Overloaded first model: the retry goes to the fallback model
+run([lead('F', 'f@x.io', 'hi')], { GEMINI_API_KEY: 'k' }, () => (ai().length < 2 ? 503 : good));
+assert.strictEqual(ctx.processNewLeads(), 1);
+assert.ok(ai()[0].url.includes('/gemini-3.5-flash-lite:') && ai()[1].url.includes('/gemini-3.5-flash:'), 'second attempt uses the fallback');
+assert.strictEqual(G(sheets)[1][11], 'Needs review');
+assert.strictEqual(G(sheets)[1][12], '', 'the started mark is cleared');
+
+// 3d. The API does not answer at all on the first model: fallback still gets the lead through
+run([lead('I', 'i@x.io', 'hi')], { GEMINI_API_KEY: 'k' }, () => (ai().length < 2 ? 'THROW' : good));
+assert.strictEqual(ctx.processNewLeads(), 1);
+assert.strictEqual(G(sheets)[1][11], 'Needs review');
+assert.strictEqual(ai().length, 2);
+
+// 3c. A row whose runs were killed three times gets Error and does not block the next row
+run([lead('G', 'g@x.io', 'hangs', ['', '', '', '', '', '', '', '', 'started, try 3']), lead('H', 'h@x.io', 'fine', ['', '', '', '', '', '', '', '', 'started, try 1'])],
+  { GEMINI_API_KEY: 'k' }, () => good);
+assert.strictEqual(ctx.processNewLeads(), 1);
+assert.deepStrictEqual(G(sheets).slice(1).map(r => r[11]), ['Error', 'Needs review']);
+assert.ok(/No answer from the model/.test(G(sheets)[1][12]));
+assert.strictEqual(ai().length, 1, 'the stuck row is not sent to the model again');
 
 // 4. Missing key; failed Telegram does not lose the lead; lock held -> no work
 run([lead('A', 'a@x.io', 'hi')], {}, () => good);
